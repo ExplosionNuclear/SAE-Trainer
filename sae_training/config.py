@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
-
 import wandb
 
 
@@ -92,18 +91,18 @@ class LanguageModelSAERunnerConfig(RunnerConfig):
     # Resampling protocol args
     use_ghost_grads: bool = False, # want to change this to true on some timeline.
     feature_sampling_window: int = 2000
-    feature_sampling_method: str = "Anthropic"  # None or Anthropic
+    feature_sampling_method: str = "anthropic"  # None or Anthropic
     resample_batches: int = 32
     feature_reinit_scale: float = 0.2
     dead_feature_window: int = 1000  # unless this window is larger feature sampling,
     dead_feature_estimation_method: str = "no_fire"
     dead_feature_threshold: float = 1e-8
 
-    # WANDB
-    log_to_wandb: bool = True
-    wandb_project: str = "mats_sae_training_language_model"
-    wandb_entity: str = None
-    wandb_log_frequency: int = 10
+    # clearml
+    log_to_clearml: bool = True
+    clearml_log_frequency: int = 10
+    clearml_project: str = "SAE_with_resampling"
+    clearml_task_name: str = "Test"
 
     # Misc
     n_checkpoints: int = 0
@@ -135,8 +134,6 @@ class LanguageModelSAERunnerConfig(RunnerConfig):
 
         self.device = torch.device(self.device)
 
-        unique_id = wandb.util.generate_id()
-        self.checkpoint_path = f"{self.checkpoint_path}/{unique_id}"
 
         print(
             f"Run name: {self.d_sae}-L1-{self.l1_coefficient}-LR-{self.lr}-Tokens-{self.total_training_tokens:3.3e}"
@@ -154,8 +151,6 @@ class LanguageModelSAERunnerConfig(RunnerConfig):
         total_training_steps = self.total_training_tokens // self.train_batch_size
         print(f"Total training steps: {total_training_steps}")
 
-        total_wandb_updates = total_training_steps // self.wandb_log_frequency
-        print(f"Total wandb updates: {total_wandb_updates}")
 
         # how many times will we sample dead neurons?
         # assert self.dead_feature_window <= self.feature_sampling_window, "dead_feature_window must be smaller than feature_sampling_window"

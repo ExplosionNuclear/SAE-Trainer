@@ -41,8 +41,7 @@ class ActivationsStore:
             first_buffer = torch.load(f"{self.cfg.cached_activations_path}/0.pt")
             buffer_size_on_disk = first_buffer.shape[0]
             n_buffers_on_disk = len(os.listdir(self.cfg.cached_activations_path))
-            # Note: we're assuming all files have the same number of tokens
-            # (which seems reasonable imo since that's what our script does)
+            
             n_activations_on_disk = buffer_size_on_disk * n_buffers_on_disk
             assert n_activations_on_disk > self.cfg.total_training_tokens, \
                 f"Only {n_activations_on_disk/1e6:.1f}M activations on disk, but cfg.total_training_tokens is {self.cfg.total_training_tokens/1e6:.1f}M."
@@ -51,12 +50,7 @@ class ActivationsStore:
         
         if create_dataloader:
             # fill buffer half a buffer, so we can mix it with a new buffer
-            self.storage_buffer_out = None
-            if self.cfg.is_transcoder:
-                # if we're a transcoder, then we want to keep a buffer for our input activations and our output activations
-                self.storage_buffer, self.storage_buffer_out = self.get_buffer(self.cfg.n_batches_in_buffer // 2)
-            else:
-                self.storage_buffer = self.get_buffer(self.cfg.n_batches_in_buffer // 2)
+            self.storage_buffer = self.get_buffer(self.cfg.n_batches_in_buffer // 2)
             self.dataloader = self.get_data_loader()
 
     def get_batch_tokens(self):
@@ -137,38 +131,22 @@ class ActivationsStore:
         return batch_tokens[:batch_size]
 
     def get_activations(self, batch_tokens, get_loss=False):
-        # TODO: get transcoders working with head indices
-        assert(not (self.cfg.is_transcoder and (self.cfg.hook_point_head_index is not None)))
         
         act_name = self.cfg.hook_point
         hook_point_layer = self.cfg.hook_point_layer
-        if self.cfg.hook_point_head_index is not None:
-            activations = self.model.run_with_cache(
-                batch_tokens,
-                names_filter=act_name,
-                stop_at_layer=hook_point_layer+1
-            )[
-                1
-            ][act_name][:,:,self.cfg.hook_point_head_index]
-        else:
-            if not self.cfg.is_transcoder:
-                activations = self.model.run_with_cache(
-                    batch_tokens,
-                    names_filter=act_name,
-                    stop_at_layer=hook_point_layer+1
-                )[
-                    1
-                ][act_name]
-            else:
-                cache = self.model.run_with_cache(
-                    batch_tokens,
-                    names_filter=[act_name, self.cfg.out_hook_point],
-                    stop_at_layer=self.cfg.out_hook_point_layer+1
-                )[1]
-                activations = (cache[act_name], cache[self.cfg.out_hook_point])
+        
+        _, cache = self.model.run_with_cache(
+            batch_tokens,
+            names_filter=act_name,
+            stop_at_layer=hook_point_layer+1
+        )
+        activations = cache[act_name]
+        del cache 
+            
 
         return activations
 
+        
     def get_buffer(self, n_batches_in_buffer):
         gc.collect()
         torch.cuda.empty_cache()
@@ -178,8 +156,6 @@ class ActivationsStore:
         d_in = self.cfg.d_in
         total_size = batch_size * n_batches_in_buffer
 
-        # TODO: get transcoders working with cached activations
-        assert(not (self.cfg.is_transcoder and self.cfg.use_cached_activations))
         if self.cfg.use_cached_activations:
             # Load the activations from disk
             buffer_size = total_size * context_size
@@ -233,47 +209,30 @@ class ActivationsStore:
             device=self.cfg.device,
         )
 
-        new_buffer_out = None
-        if self.cfg.is_transcoder:
-            new_buffer_out = torch.zeros(
-                (total_size, context_size, self.cfg.d_out),
-                dtype=self.cfg.dtype,
-                device=self.cfg.device,
-            )
-
         # Insert activations directly into pre-allocated buffer
         # pbar = tqdm(total=n_batches_in_buffer, desc="Filling buffer")
         for refill_batch_idx_start in refill_iterator:
             refill_batch_tokens = self.get_batch_tokens()
-            if not self.cfg.is_transcoder:
-                refill_activations = self.get_activations(refill_batch_tokens)
-                new_buffer[
-                    refill_batch_idx_start : refill_batch_idx_start + batch_size
-                ] = refill_activations
-            else:
-                refill_activations_in, refill_activations_out = self.get_activations(refill_batch_tokens)
-                new_buffer[
-                    refill_batch_idx_start : refill_batch_idx_start + batch_size
-                ] = refill_activations_in
-
-                new_buffer_out[
-                    refill_batch_idx_start : refill_batch_idx_start + batch_size
-                ] = refill_activations_out
-            
+            refill_activations = self.get_activations(refill_batch_tokens)
+            new_buffer[
+                refill_batch_idx_start : refill_batch_idx_start + batch_size
+            ] = refill_activations
+            del refill_activations, refill_batch_tokens  # Очистка после использования
             # pbar.update(1)
 
-        new_buffer = new_buffer.reshape(-1, d_in)
-        randperm = torch.randperm(new_buffer.shape[0])
-        new_buffer = new_buffer[randperm]
-
-        if self.cfg.is_transcoder:
-            new_buffer_out = new_buffer_out.reshape(-1, self.cfg.d_out)
-            new_buffer_out = new_buffer_out[randperm]
-
-        if self.cfg.is_transcoder:
-            return new_buffer, new_buffer_out
-        else:
-            return new_buffer
+        # Reshape и shuffle с удалением промежуточных версий
+        new_buffer_reshaped = new_buffer.reshape(-1, d_in)
+        del new_buffer 
+        
+        randperm = torch.randperm(new_buffer_reshaped.shape[0])
+        new_buffer_shuffled = new_buffer_reshaped[randperm]
+        del new_buffer_reshaped  
+        
+        
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+       
+        return new_buffer_shuffled
 
     def get_data_loader(self,) -> DataLoader:
         '''
@@ -286,52 +245,22 @@ class ActivationsStore:
         
         batch_size = self.cfg.train_batch_size
         
-        if self.cfg.is_transcoder:
-            # ugly code duplication if we're a transcoder
-            new_buffer, new_buffer_out = self.get_buffer(self.cfg.n_batches_in_buffer // 2)
-            mixing_buffer = torch.cat(
-                [new_buffer,
-                 self.storage_buffer]
-            )
-            mixing_buffer_out = torch.cat(
-                [new_buffer_out,
-                 self.storage_buffer_out]
-            )
-
-            assert(mixing_buffer.shape[0] == mixing_buffer_out.shape[0])
-            randperm = torch.randperm(mixing_buffer.shape[0])
-            mixing_buffer = mixing_buffer[randperm]
-            mixing_buffer_out = mixing_buffer_out[randperm]
-
-            self.storage_buffer = mixing_buffer[:mixing_buffer.shape[0]//2]
-            self.storage_buffer_out = mixing_buffer_out[:mixing_buffer_out.shape[0]//2]
-
-            # have to properly stack both of our new buffers into the dataloader
-            """stacked_buffers = torch.stack([
-                mixing_buffer[mixing_buffer.shape[0]//2:],
-                mixing_buffer_out[mixing_buffer.shape[0]//2:]
-            ], dim=1)"""
-            catted_buffers = torch.cat([
-                mixing_buffer[mixing_buffer.shape[0]//2:],
-                mixing_buffer_out[mixing_buffer.shape[0]//2:]
-            ], dim=1)
-
-            #dataloader = iter(DataLoader(stacked_buffers, batch_size=batch_size, shuffle=True))
-            dataloader = iter(DataLoader(catted_buffers, batch_size=batch_size, shuffle=True))
-        else:
-            # 1. # create new buffer by mixing stored and new buffer
-            mixing_buffer = torch.cat(
-                [self.get_buffer(self.cfg.n_batches_in_buffer // 2),
-                 self.storage_buffer]
-            )
-            
-            mixing_buffer = mixing_buffer[torch.randperm(mixing_buffer.shape[0])]
-            
-            # 2.  put 50 % in storage
-            self.storage_buffer = mixing_buffer[:mixing_buffer.shape[0]//2]
+        # 1. Создаём новый буфер и миксуем с сохранённым
+        new_buffer = self.get_buffer(self.cfg.n_batches_in_buffer // 2)
+        mixing_buffer = torch.cat([new_buffer, self.storage_buffer])
+        del new_buffer  
         
-            # 3. put other 50 % in a dataloader
-            dataloader = iter(DataLoader(mixing_buffer[mixing_buffer.shape[0]//2:], batch_size=batch_size, shuffle=True))
+        # 2. Перемешиваем
+        randperm = torch.randperm(mixing_buffer.shape[0])
+        mixing_buffer_shuffled = mixing_buffer[randperm]
+        del mixing_buffer  
+        
+        # 3. Разделяем на storage и dataloader
+        self.storage_buffer = mixing_buffer_shuffled[:mixing_buffer_shuffled.shape[0]//2]
+        dataloader_buffer = mixing_buffer_shuffled[mixing_buffer_shuffled.shape[0]//2:]
+    
+        # 4. Создаём dataloader
+        dataloader = iter(DataLoader(dataloader_buffer, batch_size=batch_size, shuffle=True))
         
         return dataloader
     
@@ -342,7 +271,6 @@ class ActivationsStore:
         If the DataLoader is exhausted, refill the buffer and create a new DataLoader.
         """
         try:
-            # Try to get the next batch
             return next(self.dataloader)
         except StopIteration:
             # If the DataLoader is exhausted, create a new one

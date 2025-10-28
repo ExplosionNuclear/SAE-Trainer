@@ -40,32 +40,7 @@ class SparseAutoencoder(HookedRootModule):
         self.dtype = cfg.dtype
         self.device = cfg.device
 
-        # transcoder stuff
-        self.d_out = self.d_in
-        if cfg.is_transcoder and cfg.d_out is not None:
-            self.d_out = cfg.d_out
-
-        # sparse-connection transcoder stuff
-        self.spacon_sae_W_dec = None
-        if cfg.is_sparse_connection:
-            # load in the sae decoder weights that we'll use to train sparse connections
-            sparse_connection_sae_path = cfg.sparse_connection_sae_path
-            
-            if sparse_connection_sae_path.endswith(".pt"):
-                state_dict = torch.load(sparse_connection_sae_path)
-            elif sparse_connection_sae_path.endswith(".pkl.gz"):
-                with gzip.open(sparse_connection_sae_path, 'rb') as f:
-                    state_dict = pickle.load(f)
-            elif sparse_connection_sae_path.endswith(".pkl"):
-                with open(sparse_connection_sae_path, 'rb') as f:
-                    state_dict = pickle.load(f)
-            else:
-                raise ValueError(f"Unexpected file extension: {sparse_connection_sae_path}, supported extensions are .pt, .pkl, and .pkl.gz")
-
-            self.spacon_sae_W_dec = state_dict['state_dict']['W_dec'].cuda() if not cfg.sparse_connection_use_W_enc else state_dict['state_dict']['W_enc'].cuda().T
-            del state_dict
-            torch.cuda.empty_cache()
-
+      
         # NOTE: if using resampling neurons method, you must ensure that we initialise the weights in the order W_enc, b_enc, W_dec, b_dec
         self.W_enc = nn.Parameter(
             torch.nn.init.kaiming_uniform_(
@@ -78,12 +53,11 @@ class SparseAutoencoder(HookedRootModule):
 
         self.W_dec = nn.Parameter(
             torch.nn.init.kaiming_uniform_(
-                torch.empty(self.d_sae, self.d_out, dtype=self.dtype, device=self.device)
+                torch.empty(self.d_sae, self.d_in, dtype=self.dtype, device=self.device)
             )
         )
 
         with torch.no_grad():
-            # Anthropic normalize this to have unit columns
             self.W_dec.data /= torch.norm(self.W_dec.data, dim=1, keepdim=True)
 
         self.b_dec = nn.Parameter(
@@ -93,7 +67,7 @@ class SparseAutoencoder(HookedRootModule):
         self.b_dec_out = None
         if cfg.is_transcoder:
             self.b_dec_out = nn.Parameter(
-                torch.zeros(self.d_out, dtype=self.dtype, device=self.device)
+                torch.zeros(self.d_in, dtype=self.dtype, device=self.device)
             )
 
 
@@ -102,55 +76,38 @@ class SparseAutoencoder(HookedRootModule):
         self.hook_hidden_post = HookPoint()
         self.hook_sae_out = HookPoint()
 
-        self.setup()  # Required for `HookedRootModule`s
+        self.setup()  
 
     def forward(self, x, dead_neuron_mask = None, mse_target=None):
         # move x to correct dtype
         x = x.to(self.dtype)
-        sae_in = self.hook_sae_in(
-            x - self.b_dec
-        )  # Remove encoder bias as per Anthropic
+        # Remove encoder bias as per Anthropic. 
+        sae_in = self.hook_sae_in(x - self.b_dec)  
 
-        hidden_pre = self.hook_hidden_pre(
-            einops.einsum(
-                sae_in,
-                self.W_enc,
-                "... d_in, d_in d_sae -> ... d_sae",
-            )
-            + self.b_enc
-        )
+        # Encoder: sae_in @ W_enc + b_enc
+        hidden_pre = self.hook_hidden_pre(sae_in @ self.W_enc + self.b_enc)
         feature_acts = self.hook_hidden_post(torch.nn.functional.relu(hidden_pre))
 
-        if self.cfg.is_transcoder:
-            # dumb if statement to deal with transcoders
-            # hopefully branch prediction takes care of this
-            sae_out = self.hook_sae_out(
-                einops.einsum(
-                    feature_acts,
-                    self.W_dec,
-                    "... d_sae, d_sae d_out -> ... d_out",
-                )
-                + self.b_dec_out
-            )
-        else:
-            sae_out = self.hook_sae_out(
-                einops.einsum(
-                    feature_acts,
-                    self.W_dec,
-                    "... d_sae, d_sae d_out -> ... d_out",
-                )
-                + self.b_dec
-            )
+        # Decoder: feature_acts @ W_dec + b_dec
+        sae_out = self.hook_sae_out(feature_acts @ self.W_dec + self.b_dec)
         
-        # add config for whether l2 is normalized:
-        if mse_target is None:
-            mse_loss = (torch.pow((sae_out-x.float()), 2) / (x**2).sum(dim=-1, keepdim=True).sqrt())
-        else:
-            mse_loss = (torch.pow((sae_out-mse_target.float()), 2) / (mse_target**2).sum(dim=-1, keepdim=True).sqrt())
+        # Normalized MSE: для каждого токена вычисляем ||error||^2 / ||x||^2, потом усредняем
+        # Shape: x = [batch*context, d_in]
+        # per_token_mse = [batch*context]
+
+        #x_centred = x - x.mean(dim=0, keepdim=True)
+        #mse_loss = (
+        #    torch.pow((sae_out - x.float()), 2)
+        #    / (x_centred**2).sum(dim=-1, keepdim=True).sqrt()
+        #)
+
+        per_token_mse = torch.pow((sae_out - x.float()), 2).sum(dim=-1) / ((x**2).sum(dim=-1) + 1e-8)
+        mse_loss = per_token_mse  
+        
+        
         mse_loss_ghost_resid = torch.tensor(0.0, dtype=self.dtype, device=self.device)
         # gate on config and training so evals is not slowed down.
-        if self.cfg.use_ghost_grads and self.training and dead_neuron_mask.sum() > 0:
-            assert dead_neuron_mask is not None 
+        if self.cfg.use_ghost_grads and self.training and dead_neuron_mask is not None and dead_neuron_mask.sum() > 0: 
             
             # ghost protocol
             
@@ -180,11 +137,6 @@ class SparseAutoencoder(HookedRootModule):
 
         return sae_out, feature_acts, loss, mse_loss, l1_loss, mse_loss_ghost_resid
 
-    def get_sparse_connection_loss(self):
-        dots = self.spacon_sae_W_dec @ self.W_dec.T
-        # each row is an sae feature, each column is a transcoder feature
-        loss = torch.sum(dots.abs(), dim=1).mean() # mean over each sae feature of L1 of transcoder features activated
-        return self.cfg.sparse_connection_l1_coeff * loss
 
     @torch.no_grad()
     def initialize_b_dec(self, activation_store):
@@ -197,19 +149,20 @@ class SparseAutoencoder(HookedRootModule):
             pass
         else:
             raise ValueError(f"Unexpected b_dec_init_method: {self.cfg.b_dec_init_method}")
+        
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     @torch.no_grad()
     def initialize_b_dec_with_geometric_median(self, activation_store):
-        assert(self.cfg.is_transcoder == activation_store.cfg.is_transcoder)
-
         previous_b_dec = self.b_dec.clone().cpu()
         all_activations = activation_store.storage_buffer.detach().cpu()
+        
         out = compute_geometric_median(
             all_activations,
             skip_typechecks=True, 
             maxiter=100, per_component=False
         ).median
-        
         
         previous_distances = torch.norm(all_activations - previous_b_dec, dim=-1)
         distances = torch.norm(all_activations - out, dim=-1)
@@ -218,33 +171,14 @@ class SparseAutoencoder(HookedRootModule):
         print(f"Previous distances: {previous_distances.median(0).values.mean().item()}")
         print(f"New distances: {distances.median(0).values.mean().item()}")
         
+        # Очистка промежуточных тензоров
+        del previous_b_dec, all_activations, previous_distances, distances
+        
         out = torch.tensor(out, dtype=self.dtype, device=self.device)
         self.b_dec.data = out
-
-        if self.b_dec_out is not None:
-            # stupid code duplication
-            previous_b_dec_out = self.b_dec_out.clone().cpu()
-            all_activations_out = activation_store.storage_buffer_out.detach().cpu()
-            out_out = compute_geometric_median(
-                all_activations_out,
-                skip_typechecks=True, 
-                maxiter=100, per_component=False
-            ).median
-            
-            previous_distances_out = torch.norm(all_activations_out - previous_b_dec_out, dim=-1)
-            distances_out = torch.norm(all_activations_out - out_out, dim=-1)
-            
-            print("Reinitializing b_dec with geometric median of activations")
-            print(f"Previous distances: {previous_distances_out.median(0).values.mean().item()}")
-            print(f"New distances: {distances_out.median(0).values.mean().item()}")
-            
-            out_out = torch.tensor(out_out, dtype=self.dtype, device=self.device)
-            self.b_dec_out.data = out_out
         
     @torch.no_grad()
     def initialize_b_dec_with_mean(self, activation_store):
-        assert(self.cfg.is_transcoder == activation_store.cfg.is_transcoder)
-        
         previous_b_dec = self.b_dec.clone().cpu()
         all_activations = activation_store.storage_buffer.detach().cpu()
         out = all_activations.mean(dim=0)
@@ -256,22 +190,10 @@ class SparseAutoencoder(HookedRootModule):
         print(f"Previous distances: {previous_distances.median(0).values.mean().item()}")
         print(f"New distances: {distances.median(0).values.mean().item()}")
         
+        # Очистка промежуточных тензоров
+        del previous_b_dec, all_activations, previous_distances, distances
+        
         self.b_dec.data = out.to(self.dtype).to(self.device)
-
-        if self.b_dec_out is not None:
-            # stupid code duplication        
-            previous_b_dec_out = self.b_dec_out.clone().cpu()
-            all_activations_out = activation_store.storage_buffer_out.detach().cpu()
-            out_out = all_activations_out.mean(dim=0)
-            
-            previous_distances_out = torch.norm(all_activations_out - previous_b_dec_out, dim=-1)
-            distances_out = torch.norm(all_activations_out - out_out, dim=-1)
-            
-            print("Reinitializing b_dec with mean of activations")
-            print(f"Previous distances: {previous_distances_out.median(0).values.mean().item()}")
-            print(f"New distances: {distances_out.median(0).values.mean().item()}")
-            
-            self.b_dec_out.data = out_out.to(self.dtype).to(self.device)
         
 
     @torch.no_grad()
@@ -284,7 +206,7 @@ class SparseAutoencoder(HookedRootModule):
         '''
         Resamples neurons that have been dead for `dead_neuron_window` steps, according to `frac_active`.
         
-        I'll probably break this now and fix it later!
+
         '''
         
         feature_reinit_scale = self.cfg.feature_reinit_scale
@@ -339,10 +261,10 @@ class SparseAutoencoder(HookedRootModule):
                     assert k.data.shape == (self.d_sae,)
                     v[v_key][is_dead] = 0.0
                 elif dict_idx == 2:
-                    assert k.data.shape == (self.d_sae, self.d_out)
+                    assert k.data.shape == (self.d_sae, self.d_in)
                     v[v_key][is_dead, :] = 0.0
                 elif dict_idx == 3:
-                    assert k.data.shape == (self.d_out,)
+                    assert k.data.shape == (self.d_in,)
                 else:
                     if not self.cfg.is_transcoder:
                         raise ValueError(f"Unexpected dict_idx {dict_idx}")
@@ -431,10 +353,10 @@ class SparseAutoencoder(HookedRootModule):
                     assert k.data.shape == (self.d_sae,)
                     v[v_key][dead_neuron_indices] = 0.0
                 elif dict_idx == 2:
-                    assert k.data.shape == (self.d_sae, self.d_out)
+                    assert k.data.shape == (self.d_sae, self.d_in)
                     v[v_key][dead_neuron_indices, :] = 0.0
                 elif dict_idx == 3:
-                    assert k.data.shape == (self.d_out,)
+                    assert k.data.shape == (self.d_in,)
                 else:
                     if not self.cfg.is_transcoder:
                         raise ValueError(f"Unexpected dict_idx {dict_idx}")
@@ -515,42 +437,16 @@ class SparseAutoencoder(HookedRootModule):
         returns per token loss when activations are substituted in.
         """
 
-        if not self.cfg.is_transcoder:
-            head_index = self.cfg.hook_point_head_index
-            
-            def standard_replacement_hook(activations, hook):
-                activations = self.forward(activations)[0].to(activations.dtype)
-                return activations
-            
-            def head_replacement_hook(activations, hook):
-                new_actions = self.forward(activations[:,:,head_index])[0].to(activations.dtype)
-                activations[:,:,head_index] = new_actions
-                return activations
+        def standard_replacement_hook(activations, hook):
+            activations = self.forward(activations)[0].to(activations.dtype)
+            return activations
+        
+        ce_loss_with_recons = model.run_with_hooks(
+            batch_tokens,
+            return_type="loss",
+            fwd_hooks=[(self.cfg.hook_point, standard_replacement_hook)],
+        )
     
-            replacement_hook = standard_replacement_hook if head_index is None else head_replacement_hook
-            
-            ce_loss_with_recons = model.run_with_hooks(
-                batch_tokens,
-                return_type="loss",
-                fwd_hooks=[(self.cfg.hook_point, replacement_hook)],
-            )
-        else:
-            # TODO: currently, this only works with MLP transcoders
-            assert("mlp" in self.cfg.out_hook_point)
-            
-            old_mlp = model.blocks[self.cfg.hook_point_layer]
-            class TranscoderWrapper(torch.nn.Module):
-                def __init__(self, transcoder):
-                    super().__init__()
-                    self.transcoder = transcoder
-                def forward(self, x):
-                    return self.transcoder(x)[0]
-            model.blocks[self.cfg.hook_point_layer].mlp = TranscoderWrapper(self)
-            ce_loss_with_recons = model.run_with_hooks(
-                batch_tokens,
-                return_type="loss"
-            )
-            model.blocks[self.cfg.hook_point_layer] = old_mlp
         
         return ce_loss_with_recons
         
@@ -618,28 +514,14 @@ class SparseAutoencoder(HookedRootModule):
         if path.endswith(".pt"):
             try:
                 if torch.backends.mps.is_available():
-                    state_dict = torch.load(path, map_location="mps")
+                    state_dict = torch.load(path, map_location="mps", weights_only=False)
                     state_dict["cfg"].device = "mps"
                 else:
-                    state_dict = torch.load(path)
+                    state_dict = torch.load(path, weights_only=False)
             except Exception as e:
                 raise IOError(f"Error loading the state dictionary from .pt file: {e}")
             
-        elif path.endswith(".pkl.gz"):
-            try:
-                with gzip.open(path, 'rb') as f:
-                    state_dict = pickle.load(f)
-            except Exception as e:
-                raise IOError(f"Error loading the state dictionary from .pkl.gz file: {e}")
-        elif path.endswith(".pkl"):
-            try:
-                with open(path, 'rb') as f:
-                    state_dict = pickle.load(f)
-            except Exception as e:
-                raise IOError(f"Error loading the state dictionary from .pkl file: {e}")
-        else:
-            raise ValueError(f"Unexpected file extension: {path}, supported extensions are .pt, .pkl, and .pkl.gz")
-
+        
         # Ensure the loaded state contains both 'cfg' and 'state_dict'
         if 'cfg' not in state_dict or 'state_dict' not in state_dict:
             raise ValueError("The loaded state dictionary must contain 'cfg' and 'state_dict' keys")
